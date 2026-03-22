@@ -1,0 +1,334 @@
+# ============================================================================
+# q4_gemm_inner_rvv_q4_0_v2.s
+# RVV-Forge: Optimized v2 RVV 1.0 assembly Q4_0 quantized GEMM inner kernel
+#
+# Target: rv64gcv, VLEN >= 256, RVV 1.0 ratified instructions only
+# License: MIT
+# ============================================================================
+#
+# Optimizations over v1:
+#   1. vsext.vf4 for direct i8 -> i32 widening (eliminates intermediate e16/mf2)
+#   2. Only 2 vsetvli transitions per k_pair (e8/mf4, e32/m1) instead of 3
+#   3. 2x K-pair unrolling: process 2 k_pairs per loop body, with cleanup
+#      for odd K/2. Loads for k_pair+1 overlap with compute of k_pair.
+#   4. Activation loads for k_pair+1 issued during FP compute of k_pair
+#      to hide scalar load latency on in-order cores.
+#
+# Same algorithm as v1. Per row m, per N-tile of vl columns:
+#   acc[0..vl-1] = 0.0  (FP32 accumulator)
+#   For k_pair in [0, K/2):
+#     Load packed byte: b[0..vl-1] = B_packed[k_pair * N + n..n+vl-1]
+#     Unpack: w_lo = (b & 0x0F) - 8,  w_hi = (b >> 4) - 8
+#     Sign-extend i8 -> i32 via vsext.vf4
+#     Convert i32 -> FP32
+#     Dequant: w_lo *= scale,  w_hi *= scale
+#     FMA: acc += fp32(A[m,k]) * w_lo + fp32(A[m,k+1]) * w_hi
+#   Narrow acc to FP16, add to C[m, n..n+vl-1]
+#
+# Register allocation (LMUL=1 at SEW=32, 8 elements at VLEN=256):
+#
+#   Vector registers:
+#     v0       : FP32 accumulator
+#     v1       : packed bytes for k_pair A (SEW=8 context)
+#     v2       : low nibble scratch (k_pair A), then i32 result
+#     v3       : high nibble scratch (k_pair A), then i32 result
+#     v4       : dequantized low weights FP32 (k_pair A)
+#     v5       : dequantized high weights FP32 (k_pair A)
+#     v6       : per-column scales widened to FP32 (hoisted, constant in K-loop)
+#     v7       : scratch for FP16 loads, narrowing, C read/write
+#     v8       : packed bytes for k_pair B (SEW=8 context)
+#     v9       : low nibble scratch (k_pair B)
+#     v10      : high nibble scratch (k_pair B)
+#     v11      : dequantized low weights FP32 (k_pair B)
+#     v12      : dequantized high weights FP32 (k_pair B)
+#     v13-v31  : available for future LMUL expansion
+#
+#   Scalar registers (RISC-V C ABI):
+#     a0 = M, a1 = N, a2 = K
+#     a3 = A, a4 = B_packed, a5 = scales, a6 = C, a7 = max_lmul
+#     t0 = m loop counter
+#     t1 = n loop counter (column offset)
+#     t2 = k_pair loop counter
+#     t3 = vl (element count at SEW=32)
+#     t4-t6 = scratch
+#     s0 = K/2 (number of k_pairs total)
+#     s1 = K/2 rounded down to even (unrolled loop bound)
+#     s2 = pointer to A[m, 0]
+#     s3 = N (stride for B_packed row advance)
+#     s4 = pointer to C[m, 0]
+#
+#   FP scalar registers:
+#     ft0      : scratch
+#     ft1, ft2 : activation pair for current k_pair (fp32)
+#     ft3, ft4 : activation pair for next k_pair (fp32, prefetched)
+# ============================================================================
+
+    .text
+    .balign 4
+    .global q4_gemm_inner_rvv_q4_0_v2
+    .type   q4_gemm_inner_rvv_q4_0_v2, @function
+
+q4_gemm_inner_rvv_q4_0_v2:
+    # ---- Prologue: save callee-saved registers ----
+    addi    sp, sp, -48
+    sd      s0, 0(sp)
+    sd      s1, 8(sp)
+    sd      s2, 16(sp)
+    sd      s3, 24(sp)
+    sd      s4, 32(sp)
+    sd      ra, 40(sp)
+
+    # ---- Precompute constants ----
+    srli    s0, a2, 1           # s0 = K/2 (total number of k_pairs)
+    andi    t4, s0, ~1          # round down to even
+    mv      s1, t4              # s1 = K/2 & ~1 (unrolled loop bound, even)
+    mv      s3, a1              # s3 = N (byte stride per k_pair row in B_packed)
+
+    # ---- Outer loop over M rows ----
+    li      t0, 0               # t0 = m = 0
+.Lv2_m_loop:
+    bge     t0, a0, .Lv2_m_done
+
+    # Compute pointer to A[m, 0]
+    mul     t4, t0, a2          # t4 = m * K
+    slli    t4, t4, 1           # byte offset (FP16 = 2 bytes per element)
+    add     s2, a3, t4          # s2 = &A[m, 0]
+
+    # Compute pointer to C[m, 0]
+    mul     t4, t0, a1          # t4 = m * N
+    slli    t4, t4, 1           # byte offset (FP16 = 2 bytes per element)
+    add     s4, a6, t4          # s4 = &C[m, 0]
+
+    # ---- N-tile loop: process vl columns per iteration ----
+    li      t1, 0               # t1 = n = 0
+.Lv2_n_loop:
+    bge     t1, a1, .Lv2_n_done
+
+    # Set vl for SEW=32, LMUL=1 (determines how many columns we process)
+    sub     t4, a1, t1          # remaining columns = N - n
+    vsetvli t3, t4, e32, m1, ta, ma
+    # t3 = vl = min(remaining, VLMAX)
+
+    # ---- Zero the FP32 accumulator ----
+    vmv.v.i v0, 0               # v0 = 0.0 (all-zero bits = +0.0 in FP32)
+
+    # ---- Hoist per-column scales: load FP16, widen to FP32 ----
+    # Scales are constant across the K-loop for a given N-tile, so load once.
+    slli    t4, t1, 1           # n * 2 bytes
+    add     t4, a5, t4          # &scales[n]
+    vsetvli zero, t3, e16, mf2, ta, ma
+    vle16.v v7, (t4)            # v7 = scales[n..n+vl-1] (FP16)
+    vfwcvt.f.f.v v6, v7         # v6 = fp32(scales) (LMUL=1 at SEW=32)
+
+    # ---- K-reduction loop (2x unrolled) ----
+    # Process 2 k_pairs per iteration. If K/2 is odd, the last k_pair
+    # is handled by a cleanup block after the main loop.
+    li      t2, 0               # t2 = k_pair index
+
+    # Skip the unrolled loop entirely if fewer than 2 k_pairs
+    li      t4, 2
+    blt     s0, t4, .Lv2_k_cleanup_check
+
+.Lv2_k_unrolled_loop:
+    bge     t2, s1, .Lv2_k_cleanup_check
+
+    # ==================================================================
+    # K-PAIR A (index t2): load bytes, unpack, subtract zero-point
+    # ==================================================================
+
+    # Compute address of B_packed for k_pair A
+    mul     t4, t2, s3          # k_pair * N
+    add     t4, t4, t1          # + n (column offset)
+    add     t4, a4, t4          # &B_packed[k_pair*N + n]
+
+    # Also compute address for k_pair B (= k_pair A + 1)
+    add     t5, t4, s3          # &B_packed[(k_pair+1)*N + n]
+
+    # Switch to e8/mf4 for byte loads and integer nibble ops
+    vsetvli zero, t3, e8, mf4, ta, ma
+
+    # Load packed bytes for both k_pairs
+    vle8.v  v1, (t4)            # v1 = packed bytes, k_pair A
+    vle8.v  v8, (t5)            # v8 = packed bytes, k_pair B
+
+    # Unpack nibbles for k_pair A
+    li      t6, 0x0F
+    vand.vx v2, v1, t6          # v2 = low nibble A (0..15)
+    vsrl.vi v3, v1, 4           # v3 = high nibble A (0..15)
+
+    # Subtract zero-point (8) in integer domain. Result is signed: -8..+7.
+    li      t6, 8
+    vsub.vx v2, v2, t6          # v2 = int8(lo_A - 8)
+    vsub.vx v3, v3, t6          # v3 = int8(hi_A - 8)
+
+    # Unpack nibbles for k_pair B (still at e8/mf4)
+    li      t6, 0x0F
+    vand.vx v9, v8, t6          # v9 = low nibble B (0..15)
+    vsrl.vi v10, v8, 4          # v10 = high nibble B (0..15)
+    li      t6, 8
+    vsub.vx v9, v9, t6          # v9 = int8(lo_B - 8)
+    vsub.vx v10, v10, t6        # v10 = int8(hi_B - 8)
+
+    # ==================================================================
+    # Load activations for k_pair A now (scalar FP16 -> FP32)
+    # ==================================================================
+    slli    t4, t2, 2           # k_pair_A * 4 bytes (2 FP16 values per k_pair)
+    add     t4, s2, t4          # &A[m, k_pair_A * 2]
+    flh     ft1, 0(t4)          # ft1 = A[m, 2*k_pair_A]     (FP16)
+    flh     ft2, 2(t4)          # ft2 = A[m, 2*k_pair_A + 1] (FP16)
+    fcvt.s.h ft1, ft1           # ft1 = fp32(A[m, 2*k_pair_A])
+    fcvt.s.h ft2, ft2           # ft2 = fp32(A[m, 2*k_pair_A + 1])
+
+    # Prefetch activations for k_pair B (hide latency during FP compute below)
+    addi    t4, t4, 4           # &A[m, 2*(k_pair_A+1)]
+    flh     ft3, 0(t4)          # ft3 = A[m, 2*k_pair_B]     (FP16)
+    flh     ft4, 2(t4)          # ft4 = A[m, 2*k_pair_B + 1] (FP16)
+    fcvt.s.h ft3, ft3           # ft3 = fp32
+    fcvt.s.h ft4, ft4           # ft4 = fp32
+
+    # ==================================================================
+    # Switch to e32/m1 for all FP work (both k_pairs)
+    # This is the second (and last) vsetvli in the unrolled loop body.
+    # ==================================================================
+    vsetvli zero, t3, e32, m1, ta, ma
+
+    # ---- Process k_pair A ----
+
+    # Sign-extend i8 -> i32 directly (vsext.vf4, 4x widening)
+    vsext.vf4 v4, v2            # v4 = i32(lo_A - 8)
+    vsext.vf4 v5, v3            # v5 = i32(hi_A - 8)
+
+    # Convert signed i32 -> FP32
+    vfcvt.f.x.v v4, v4          # v4 = fp32(lo_A - 8)
+    vfcvt.f.x.v v5, v5          # v5 = fp32(hi_A - 8)
+
+    # Multiply by per-column scale (v6 is hoisted, constant across K-loop)
+    vfmul.vv v4, v4, v6         # v4 = dequant_lo_A
+    vfmul.vv v5, v5, v6         # v5 = dequant_hi_A
+
+    # FMA into accumulator with activation scalars
+    vfmacc.vf v0, ft1, v4       # acc += a_lo_A * dequant_lo_A
+    vfmacc.vf v0, ft2, v5       # acc += a_hi_A * dequant_hi_A
+
+    # ---- Process k_pair B ----
+    # Activations for B are already in ft3, ft4 (prefetched above).
+    # Nibble data is in v9, v10 (unpacked above at e8/mf4).
+    # We are already at e32/m1 from k_pair A processing.
+
+    # Sign-extend i8 -> i32 directly
+    vsext.vf4 v11, v9           # v11 = i32(lo_B - 8)
+    vsext.vf4 v12, v10          # v12 = i32(hi_B - 8)
+
+    # Convert signed i32 -> FP32
+    vfcvt.f.x.v v11, v11        # v11 = fp32(lo_B - 8)
+    vfcvt.f.x.v v12, v12        # v12 = fp32(hi_B - 8)
+
+    # Multiply by per-column scale
+    vfmul.vv v11, v11, v6       # v11 = dequant_lo_B
+    vfmul.vv v12, v12, v6       # v12 = dequant_hi_B
+
+    # FMA into accumulator
+    vfmacc.vf v0, ft3, v11      # acc += a_lo_B * dequant_lo_B
+    vfmacc.vf v0, ft4, v12      # acc += a_hi_B * dequant_hi_B
+
+    # ---- Advance k_pair by 2 (unrolled step) ----
+    addi    t2, t2, 2
+    j       .Lv2_k_unrolled_loop
+
+    # ==================================================================
+    # Cleanup: handle the last k_pair if K/2 is odd
+    # ==================================================================
+.Lv2_k_cleanup_check:
+    bge     t2, s0, .Lv2_k_done
+
+    # Exactly one k_pair remains. Process it without unrolling.
+
+    # Compute address of B_packed for this k_pair
+    mul     t4, t2, s3          # k_pair * N
+    add     t4, t4, t1          # + n
+    add     t4, a4, t4          # &B_packed[k_pair*N + n]
+
+    # Switch to e8/mf4 for byte load and nibble ops
+    vsetvli zero, t3, e8, mf4, ta, ma
+    vle8.v  v1, (t4)            # v1 = packed bytes
+
+    # Unpack nibbles
+    li      t6, 0x0F
+    vand.vx v2, v1, t6          # v2 = low nibble (0..15)
+    vsrl.vi v3, v1, 4           # v3 = high nibble (0..15)
+
+    # Subtract zero-point
+    li      t6, 8
+    vsub.vx v2, v2, t6          # v2 = int8(lo - 8)
+    vsub.vx v3, v3, t6          # v3 = int8(hi - 8)
+
+    # Load activation scalars for this k_pair
+    slli    t4, t2, 2           # k_pair * 4
+    add     t4, s2, t4          # &A[m, 2*k_pair]
+    flh     ft1, 0(t4)          # ft1 = A[m, 2*k_pair] (FP16)
+    flh     ft2, 2(t4)          # ft2 = A[m, 2*k_pair+1] (FP16)
+    fcvt.s.h ft1, ft1           # ft1 = fp32
+    fcvt.s.h ft2, ft2           # ft2 = fp32
+
+    # Switch to e32/m1 for widening and FP work
+    vsetvli zero, t3, e32, m1, ta, ma
+
+    # Sign-extend i8 -> i32 directly
+    vsext.vf4 v4, v2            # v4 = i32(lo - 8)
+    vsext.vf4 v5, v3            # v5 = i32(hi - 8)
+
+    # Convert i32 -> FP32
+    vfcvt.f.x.v v4, v4          # v4 = fp32(lo - 8)
+    vfcvt.f.x.v v5, v5          # v5 = fp32(hi - 8)
+
+    # Multiply by per-column scale
+    vfmul.vv v4, v4, v6         # v4 = dequant_lo
+    vfmul.vv v5, v5, v6         # v5 = dequant_hi
+
+    # FMA into accumulator
+    vfmacc.vf v0, ft1, v4       # acc += a_lo * dequant_lo
+    vfmacc.vf v0, ft2, v5       # acc += a_hi * dequant_hi
+
+.Lv2_k_done:
+    # ==================================================================
+    # Store result: narrow FP32 accumulator to FP16, add to C[m, n..n+vl-1]
+    # ==================================================================
+
+    # Load existing C values as FP16
+    slli    t4, t1, 1           # n * 2 bytes
+    add     t4, s4, t4          # &C[m, n]
+
+    vsetvli zero, t3, e16, mf2, ta, ma
+    vle16.v v7, (t4)            # v7 = C[m, n..n+vl-1] (FP16)
+
+    # Widen C from FP16 to FP32, add accumulator
+    vfwcvt.f.f.v v2, v7         # v2 = fp32(C_old)
+    vsetvli zero, t3, e32, m1, ta, ma
+    vfadd.vv v0, v0, v2         # v0 = acc + C_old (FP32)
+
+    # Narrow FP32 -> FP16 for store (vfncvt.f.f.w)
+    vsetvli zero, t3, e16, mf2, ta, ma
+    vfncvt.f.f.w v7, v0         # v7 = fp16(result)
+
+    vse16.v v7, (t4)            # store to C[m, n..n+vl-1]
+
+    # ---- Advance n by vl ----
+    add     t1, t1, t3
+    j       .Lv2_n_loop
+
+.Lv2_n_done:
+    addi    t0, t0, 1
+    j       .Lv2_m_loop
+
+.Lv2_m_done:
+    # ---- Epilogue: restore callee-saved registers ----
+    ld      s0, 0(sp)
+    ld      s1, 8(sp)
+    ld      s2, 16(sp)
+    ld      s3, 24(sp)
+    ld      s4, 32(sp)
+    ld      ra, 40(sp)
+    addi    sp, sp, 48
+    ret
+
+    .size   q4_gemm_inner_rvv_q4_0_v2, .-q4_gemm_inner_rvv_q4_0_v2
